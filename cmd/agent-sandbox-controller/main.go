@@ -463,14 +463,15 @@ func main() {
 		sandboxRecorder = mgr.GetEventRecorder("sandbox-controller")
 	}
 
-	if err = (&controllers.SandboxReconciler{
+	sandboxReconciler := &controllers.SandboxReconciler{
 		Client:            mgr.GetClient(),
 		Scheme:            mgr.GetScheme(),
 		Recorder:          sandboxRecorder,
 		Tracer:            instrumenter,
 		ClusterDomain:     clusterDomain,
 		WriteBehindWindow: sandboxWriteBehindWindow,
-	}).SetupWithManager(mgr, sandboxConcurrentWorkers); err != nil {
+	}
+	if err = sandboxReconciler.SetupWithManager(mgr, sandboxConcurrentWorkers); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Sandbox")
 		os.Exit(1)
 	}
@@ -525,6 +526,7 @@ func main() {
 			AllowedLabelDomains:             allowedDomains,
 			DisableObservabilityAnnotations: disableClaimObservabilityAnnotations,
 			WarmCandidateGracePeriod:        sandboxClaimWarmCandidateGracePeriod,
+			PostAdoptionSync:                sandboxReconciler.SyncAdoptedSandbox,
 		}).SetupWithManager(mgr, sandboxClaimConcurrentWorkers); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SandboxClaim")
 			os.Exit(1)
