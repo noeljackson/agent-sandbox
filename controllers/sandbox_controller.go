@@ -398,6 +398,50 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return result, err
 }
 
+// SyncAdoptedSandbox eagerly reconciles an adopted Sandbox's backing Pod
+// metadata and Sandbox status in-process right after warm-pool adoption,
+// eliminating the API-server watch round-trip between SandboxClaimReconciler
+// and SandboxReconciler.
+//
+// Only runs when the Sandbox is active (not deleting, not suspended, not
+// expired), WriteBehindWindow is 0, and its backing Pod is already present in
+// the cache and owned by this Sandbox. Any missing/unowned resource or error
+// leaves the Sandbox untouched for the normal Sandbox informer watch.
+func (r *SandboxReconciler) SyncAdoptedSandbox(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) error {
+	if sandbox == nil ||
+		!sandbox.DeletionTimestamp.IsZero() ||
+		sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended ||
+		r.WriteBehindWindow > 0 {
+		return nil
+	}
+	if expired, _ := checkSandboxExpiry(sandbox, time.Now()); expired {
+		return nil
+	}
+
+	podName := resolvePodName(sandbox)
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: sandbox.Namespace}, pod); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !isOwnedBySandbox(pod, sandbox) {
+		return nil
+	}
+
+	oldStatus := sandbox.Status.DeepCopy()
+	if err := r.reconcileChildResources(ctx, sandbox, nil); err != nil {
+		sandbox.Status = *oldStatus
+		return err
+	}
+	if err := r.updateStatus(ctx, oldStatus, sandbox); err != nil {
+		sandbox.Status = *oldStatus
+		return err
+	}
+	return nil
+}
+
 // namespaceTerminatingRequeue is how long to wait before re-checking a
 // Sandbox whose namespace is terminating; normally it is gone by then.
 const namespaceTerminatingRequeue = 30 * time.Second

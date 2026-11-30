@@ -279,6 +279,28 @@ type SandboxClaimReconciler struct {
 	// cold creation. Zero-value construction falls back to DefaultWarmCandidateGracePeriod.
 	// The CLI flag requires a positive duration and rejects <= 0 at startup.
 	WarmCandidateGracePeriod time.Duration
+	// PostAdoptionSync is an optional in-process hook invoked immediately after
+	// warm-pool adoption commits on the Sandbox so the backing Pod's metadata
+	// and Sandbox status converge in the same reconcile pass without waiting
+	// for an API-server watch round-trip to SandboxReconciler.
+	PostAdoptionSync func(ctx context.Context, sandbox *v1beta1.Sandbox) error
+	// sandboxOwnerIndexed is set by SetupWithManager once the cache field index
+	// mapping controller SandboxClaim UID -> Sandbox is registered.
+	sandboxOwnerIndexed bool
+}
+
+const sandboxClaimOwnerUIDIndex = ".metadata.ownerReferences.controllerSandboxClaimUID"
+
+func sandboxClaimOwnerUIDIndexer(rawObj client.Object) []string {
+	sb, ok := rawObj.(*v1beta1.Sandbox)
+	if !ok {
+		return nil
+	}
+	ctrl := metav1.GetControllerOf(sb)
+	if ctrl == nil || !utils.MatchesGroupKind(ctrl, extensionsv1beta1.GroupVersion.Group, extensionsv1beta1.SandboxClaimKind) {
+		return nil
+	}
+	return []string{string(ctrl.UID)}
 }
 
 //+kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxclaims,verbs=get;list;watch;create;update;patch;delete
@@ -591,14 +613,19 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 	}
 
 	// Fast path: try to find existing or adopt from warm pool before template lookup.
-	sandbox, err := r.getOrCreateSandbox(ctx, claim, nil)
-	logger.V(1).Info("getOrCreateSandbox result", "sandboxFound", sandbox != nil, "err", err, "claim", claim.Name)
+	sandbox, freshlyAdopted, err := r.getOrCreateSandboxWithOrigin(ctx, claim, nil)
+	logger.V(1).Info("getOrCreateSandbox result", "sandboxFound", sandbox != nil, "freshlyAdopted", freshlyAdopted, "err", err, "claim", claim.Name)
 	if err != nil {
 		return nil, err
 	}
 	if sandbox != nil {
-		// Found or adopted. Reconcile network policy (best effort, non blocking).
-		logger.V(1).Info("Fast path: sandbox found or adopted, reconciling network policy", "claim", claim.Name)
+		if freshlyAdopted {
+			// completeAdoption already synced template and claim metadata onto
+			// the adopted Sandbox; skip the redundant template lookup and diff.
+			return sandbox, nil
+		}
+		// Found existing sandbox. Reconcile metadata drift against template.
+		logger.V(1).Info("Fast path: sandbox found, checking template metadata", "claim", claim.Name)
 		template, templateErr := r.getTemplate(ctx, claim)
 		if templateErr != nil {
 			logger.Error(templateErr, "failed to get template of the warmpool for network policy reconciliation (non-fatal)", "claim", claim.Name, "warmPool", claim.Spec.WarmPoolRef.Name)
@@ -1250,44 +1277,73 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 
 			logger.V(4).Info("Attempting sandbox adoption", "sandbox candidate", adopted.Name, "warm pool", poolName, "claim", claim.Name)
 
-			// Update claim to record adoption (optimistic lock)
+			// Overlap the claim assignment update and the optimistically locked
+			// sandbox ownership transfer (distinct K8s objects) to save one full
+			// API round-trip on the warm-adoption critical path. Use a snapshot
+			// of claim for completeAdoption so neither goroutine races on
+			// claim.Annotations.
+			claimForAdoption := claim.DeepCopy()
 			if claim.Annotations == nil {
 				claim.Annotations = make(map[string]string)
 			}
 			claim.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] = adopted.Name
-			if err := r.Update(ctx, claim); err != nil {
-				if !k8errors.IsConflict(err) {
-					r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
-					logger.Error(err, "Failed to update claim for adoption", "claim", claim.Name, "sandbox", adopted.Name)
-					return false, err
-				}
-				// 409: the cached base was stale (typically behind a write this
-				// controller committed itself, e.g. the observability annotation
-				// patch). Retry in-pass against a fresh read instead of failing
-				// the pass — this resolves in single-digit milliseconds and
-				// keeps the popped candidate from being burned on a doomed pass.
-				if retryErr := r.retryAdoptionAnnotation(ctx, claim, adopted.Name); retryErr != nil {
-					r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
-					if k8errors.IsConflict(retryErr) {
-						// Retries exhausted on persistent contention: surface it
-						// with the benign AdoptionConflict condition reason and
-						// let the per-item failure backoff pace further retries.
-						return false, fmt.Errorf("%w: claim %s: %w", errAdoptionConflict, claim.Name, retryErr)
+
+			var (
+				claimErr error
+				adoptErr error
+				wg       sync.WaitGroup
+			)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				if err := r.Update(ctx, claim); err != nil {
+					if !k8errors.IsConflict(err) {
+						claimErr = err
+						return
 					}
-					return false, retryErr
+					// 409: the cached base was stale (typically behind a write this
+					// controller committed itself, e.g. the observability annotation
+					// patch). Retry in-pass against a fresh read instead of failing
+					// the pass — this resolves in single-digit milliseconds and
+					// keeps the popped candidate from being burned on a doomed pass.
+					if retryErr := r.retryAdoptionAnnotation(ctx, claim, adopted.Name); retryErr != nil {
+						if k8errors.IsConflict(retryErr) {
+							// Retries exhausted on persistent contention: surface it
+							// with the benign AdoptionConflict condition reason and
+							// let the per-item failure backoff pace further retries.
+							claimErr = fmt.Errorf("%w: claim %s: %w", errAdoptionConflict, claim.Name, retryErr)
+							return
+						}
+						claimErr = retryErr
+					}
 				}
+			}()
+			go func() {
+				defer wg.Done()
+				// Call helper to complete adoption (patch sandbox).
+				// Note: we deliberately do not call applyClaimWorkspaceResourcesToPodSpec here.
+				// Per-claim workspaceResources cause warm-pool adoption to be skipped earlier
+				// in getOrCreateSandbox (see hasWorkspaceResourceOverrides), so this code path
+				// is only reached for claims without overrides.
+				adoptErr = r.completeAdoption(ctx, claimForAdoption, adopted)
+			}()
+			wg.Wait()
+
+			if claimErr != nil {
+				if adoptErr != nil && !k8errors.IsNotFound(adoptErr) && !k8errors.IsConflict(adoptErr) {
+					r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
+				}
+				if !errors.Is(claimErr, errAdoptionConflict) {
+					logger.Error(claimErr, "Failed to update claim for adoption", "claim", claim.Name, "sandbox", adopted.Name)
+				}
+				return false, claimErr
 			}
 
-			// Call helper to complete adoption (patch sandbox).
-			// Note: we deliberately do not call applyClaimWorkspaceResourcesToPodSpec here.
-			// Per-claim workspaceResources cause warm-pool adoption to be skipped earlier
-			// in getOrCreateSandbox (see hasWorkspaceResourceOverrides), so this code path
-			// is only reached for claims without overrides.
-			if err := r.completeAdoption(ctx, claim, adopted); err != nil {
-				if !k8errors.IsNotFound(err) && !k8errors.IsConflict(err) {
+			if adoptErr != nil {
+				if !k8errors.IsNotFound(adoptErr) && !k8errors.IsConflict(adoptErr) {
 					r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
-					logger.Error(err, "Failed to complete adoption for candidate sandbox", "sandbox candidate", adopted.Name, "claim", claim.Name)
-					return false, err
+					logger.Error(adoptErr, "Failed to complete adoption for candidate sandbox", "sandbox candidate", adopted.Name, "claim", claim.Name)
+					return false, adoptErr
 				}
 				// A 404/409 only proves the cached candidate view is stale.
 				// The annotation is already committed: never move on to
@@ -1299,6 +1355,13 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 					return false, resolveErr
 				}
 				resolved.DeepCopyInto(adopted)
+			}
+
+			if r.PostAdoptionSync != nil {
+				if syncErr := r.PostAdoptionSync(ctx, adopted); syncErr != nil {
+					logger.V(1).Info("Eager post-adoption sandbox sync deferred to SandboxReconciler",
+						"sandbox", adopted.Name, "claim", claim.Name, "error", syncErr)
+				}
 			}
 
 			logger.Info("Successfully adopted sandbox from warm pool", "sandbox", adopted.Name, "claim", claim.Name)
@@ -2096,7 +2159,12 @@ func (r *SandboxClaimReconciler) warmCandidateRetryAfter(claim *extensionsv1beta
 	return min(warmCandidateRetryInterval, remaining), true
 }
 
-func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, _ *extensionsv1beta1.SandboxTemplate) (*v1beta1.Sandbox, error) {
+func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, tmpl *extensionsv1beta1.SandboxTemplate) (*v1beta1.Sandbox, error) {
+	sb, _, err := r.getOrCreateSandboxWithOrigin(ctx, claim, tmpl)
+	return sb, err
+}
+
+func (r *SandboxClaimReconciler) getOrCreateSandboxWithOrigin(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, _ *extensionsv1beta1.SandboxTemplate) (*v1beta1.Sandbox, bool, error) {
 	logger := log.FromContext(ctx)
 	logger.V(1).Info("Executing getOrCreateSandbox", "claim", claim.Name)
 
@@ -2114,12 +2182,12 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 					launchType = v1beta1.SandboxLaunchTypeWarm
 				}
 				if err := r.initializeSandboxLaunchTypeLabel(ctx, sandbox, launchType); err != nil {
-					return nil, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", sandbox.Name, err)
+					return nil, false, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", sandbox.Name, err)
 				}
-				return sandbox, nil
+				return sandbox, false, nil
 			}
 		} else if !k8errors.IsNotFound(err) {
-			return nil, fmt.Errorf("failed to get sandbox %q from status: %w", statusName, err)
+			return nil, false, fmt.Errorf("failed to get sandbox %q from status: %w", statusName, err)
 		}
 	}
 
@@ -2150,9 +2218,9 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 					}
 				}
 				if err := r.initializeSandboxLaunchTypeLabel(ctx, sandbox, v1beta1.SandboxLaunchTypeWarm); err != nil {
-					return nil, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", sandbox.Name, err)
+					return nil, false, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", sandbox.Name, err)
 				}
-				return sandbox, nil
+				return sandbox, false, nil
 			}
 
 			controllerRef := metav1.GetControllerOf(sandbox)
@@ -2161,7 +2229,7 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 				logger.Info("Sandbox found in claim metadata still in warm pool, trying to complete adoption", "sandbox", sbName, "claim", claim.Name)
 				revision, err := r.currentPoolRevision(ctx, claim)
 				if err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				if err := errors.Join(verifySandboxCandidate(sandbox, claim), verifyCandidateRevision(ctx, sandbox, revision)); err != nil {
 					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", err.Error())
@@ -2172,19 +2240,19 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 						delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
 					}
 					if err := r.Patch(ctx, claim, patch); err != nil {
-						return nil, fmt.Errorf("failed to remove invalid sandbox reference: %w", err)
+						return nil, false, fmt.Errorf("failed to remove invalid sandbox reference: %w", err)
 					}
 				} else {
 					if err := r.completeAdoption(ctx, claim, sandbox); err != nil {
 						if !k8errors.IsNotFound(err) && !k8errors.IsConflict(err) {
-							return nil, fmt.Errorf("failed to complete adoption of %q: %w", sbName, err)
+							return nil, false, fmt.Errorf("failed to complete adoption of %q: %w", sbName, err)
 						}
 						// A 404/409 only proves the cached view is stale; never
 						// fall through to another candidate while the claim
 						// references this one — resolve authoritatively.
 						resolved, resolveErr := r.resolveAdoptionCompletion(ctx, claim, sbName)
 						if resolveErr != nil {
-							return nil, resolveErr
+							return nil, false, resolveErr
 						}
 						sandbox = resolved
 					}
@@ -2195,11 +2263,17 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 							logger.Info("Successfully migrated legacy sandbox label to annotation during adoption completion", "claim", claim.Name)
 						}
 					}
+					if r.PostAdoptionSync != nil {
+						if syncErr := r.PostAdoptionSync(ctx, sandbox); syncErr != nil {
+							logger.V(1).Info("Eager post-adoption sandbox sync deferred to SandboxReconciler",
+								"sandbox", sandbox.Name, "claim", claim.Name, "error", syncErr)
+						}
+					}
 					// The server's response is in `sandbox`; returning it finalizes
 					// status in this pass. No requeue: the Owns(&Sandbox{}) watch
 					// drives convergence (#1107).
 					logger.V(4).Info("Completed adoption for sandbox", "sandbox", sbName, "claim", claim.Name)
-					return sandbox, nil
+					return sandbox, true, nil
 				}
 			}
 			if controllerRef != nil {
@@ -2214,7 +2288,7 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 						delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
 					}
 					if err := r.Patch(ctx, claim, patch); err != nil {
-						return nil, fmt.Errorf("failed to remove sandbox reference owned by another claim: %w", err)
+						return nil, false, fmt.Errorf("failed to remove sandbox reference owned by another claim: %w", err)
 					}
 				}
 			}
@@ -2228,11 +2302,34 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 				delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
 			}
 			if err := r.Patch(ctx, claim, patch); err != nil {
-				return nil, fmt.Errorf("failed to remove stale sandbox reference from claim metadata: %w", err)
+				return nil, false, fmt.Errorf("failed to remove stale sandbox reference from claim metadata: %w", err)
 			}
 			logger.Info("Successfully removed stale sandbox reference from claim metadata", "sandbox", sbName, "claim", claim.Name)
 		} else {
-			return nil, fmt.Errorf("failed to get sandbox %q for sandbox name lookup: %w", sbName, err)
+			return nil, false, fmt.Errorf("failed to get sandbox %q for sandbox name lookup: %w", sbName, err)
+		}
+	}
+
+	// Recover a Sandbox already owned by this claim when an earlier parallel
+	// adoption committed the Sandbox ownership transfer before the claim
+	// annotation write landed (e.g. controller crash or transient claim error).
+	if r.sandboxOwnerIndexed && claim.UID != "" {
+		owned, err := r.findOwnedSandboxByIndex(ctx, claim)
+		if err != nil {
+			return nil, false, err
+		}
+		if owned != nil {
+			if owned.Name != claim.Name {
+				if err := r.retryAdoptionAnnotation(ctx, claim, owned.Name); err != nil {
+					return nil, false, err
+				}
+				if err := r.initializeSandboxLaunchTypeLabel(ctx, owned, v1beta1.SandboxLaunchTypeWarm); err != nil {
+					return nil, false, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", owned.Name, err)
+				}
+			} else if err := r.initializeSandboxLaunchTypeLabel(ctx, owned, v1beta1.SandboxLaunchTypeCold); err != nil {
+				return nil, false, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", owned.Name, err)
+			}
+			return owned, false, nil
 		}
 	}
 
@@ -2247,7 +2344,7 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), sandbox); err != nil {
 		sandbox = nil
 		if !k8errors.IsNotFound(err) {
-			return nil, fmt.Errorf("failed to get sandbox %q: %w", claim.Name, err)
+			return nil, false, fmt.Errorf("failed to get sandbox %q: %w", claim.Name, err)
 		}
 	}
 
@@ -2256,19 +2353,19 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 		if !metav1.IsControlledBy(sandbox, claim) {
 			err := fmt.Errorf("sandbox %q is not controlled by claim %q. Please use a different claim name or delete the sandbox manually", sandbox.Name, claim.Name)
 			logger.Error(err, "Sandbox controller mismatch")
-			return nil, err
+			return nil, false, err
 		}
 		if err := r.initializeSandboxLaunchTypeLabel(ctx, sandbox, v1beta1.SandboxLaunchTypeCold); err != nil {
-			return nil, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", sandbox.Name, err)
+			return nil, false, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", sandbox.Name, err)
 		}
-		return sandbox, nil
+		return sandbox, false, nil
 	}
 
 	// Implicit Cold Start Detection (Bypassing the Queue):
 	// If len(claim.Spec.Env) > 0 or len(claim.Spec.VolumeClaimTemplates) > 0, the controller immediately bypasses the warm pool queue.
 	if len(claim.Spec.Env) > 0 || len(claim.Spec.VolumeClaimTemplates) > 0 {
 		logger.Info("Bypassing warm pool adoption because custom configuration is provided (env or volume claim templates)", "claim", claim.Name)
-		return nil, nil
+		return nil, false, nil
 	}
 
 	// When the claim overrides workspace resources, skip warm-pool adoption and
@@ -2278,20 +2375,20 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 	// until restart. Cold creation is the supported path for per-claim sizing.
 	if hasWorkspaceResourceOverrides(claim) {
 		logger.Info("Skipping warm-pool adoption for claim with WorkspaceResources override", "claim", claim.Name)
-		return nil, nil
+		return nil, false, nil
 	}
 
 	// Go to the custom queue instead of standard r.List()
 	adopted, pendingNetworkCandidates, err := r.adoptSandboxFromCandidates(ctx, claim)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if adopted != nil {
-		return adopted, nil
+		return adopted, true, nil
 	}
 	if pendingNetworkCandidates > 0 {
 		if retryAfter, ok := r.warmCandidateRetryAfter(claim, time.Now()); ok {
-			return nil, &warmCandidatesPendingError{
+			return nil, false, &warmCandidatesPendingError{
 				pendingCandidates: pendingNetworkCandidates,
 				retryAfter:        retryAfter,
 			}
@@ -2306,6 +2403,23 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 	}
 
 	// No warm pool sandbox available; caller decides whether to create
+	return nil, false, nil
+}
+
+func (r *SandboxClaimReconciler) findOwnedSandboxByIndex(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (*v1beta1.Sandbox, error) {
+	list := &v1beta1.SandboxList{}
+	if err := r.List(ctx, list,
+		client.InNamespace(claim.Namespace),
+		client.MatchingFields{sandboxClaimOwnerUIDIndex: string(claim.UID)},
+	); err != nil {
+		return nil, fmt.Errorf("failed to list sandboxes owned by claim %q: %w", claim.Name, err)
+	}
+	for i := range list.Items {
+		sb := &list.Items[i]
+		if sb.DeletionTimestamp.IsZero() && metav1.IsControlledBy(sb, claim) {
+			return sb.DeepCopy(), nil
+		}
+	}
 	return nil, nil
 }
 
@@ -2648,6 +2762,11 @@ func (r *SandboxClaimReconciler) SetupWithManager(mgr ctrl.Manager, concurrentWo
 	}); err != nil {
 		return err
 	}
+
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &v1beta1.Sandbox{}, sandboxClaimOwnerUIDIndex, sandboxClaimOwnerUIDIndexer); err != nil {
+		return err
+	}
+	r.sandboxOwnerIndexed = true
 
 	sandboxOwnsPredicate := predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
