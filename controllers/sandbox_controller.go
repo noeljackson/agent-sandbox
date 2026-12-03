@@ -398,6 +398,47 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	return result, err
 }
 
+// SyncAdoptedPodMetadata patches the backing Pod's metadata immediately after
+// warm-pool adoption commits on the Sandbox, sharing updatePodMetadata with
+// reconcilePod so SandboxReconciler observes zero Pod metadata drift on its
+// follow-up pass.
+//
+// Only runs when the Sandbox is active (non-empty UID, not deleting, not
+// suspended, not expired), WriteBehindWindow is 0, and the backing Pod is
+// present, not deleting, and controller-owned by this Sandbox. Any missing or
+// unowned Pod or transient error is non-fatal and leaves convergence to
+// SandboxReconciler's normal watch.
+func (r *SandboxReconciler) SyncAdoptedPodMetadata(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) error {
+	if sandbox == nil ||
+		sandbox.UID == "" ||
+		!sandbox.DeletionTimestamp.IsZero() ||
+		sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended ||
+		r.WriteBehindWindow > 0 {
+		return nil
+	}
+	if expired, _ := checkSandboxExpiry(sandbox, time.Now()); expired {
+		return nil
+	}
+
+	podName := resolvePodName(sandbox)
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: sandbox.Namespace}, pod); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !pod.DeletionTimestamp.IsZero() || !isOwnedBySandbox(pod, sandbox) {
+		return nil
+	}
+
+	patch := client.MergeFrom(pod.DeepCopy())
+	if !r.updatePodMetadata(ctx, pod, sandbox, NameHash(sandbox.Name)) {
+		return nil
+	}
+	return r.Patch(ctx, pod, patch)
+}
+
 // namespaceTerminatingRequeue is how long to wait before re-checking a
 // Sandbox whose namespace is terminating; normally it is gone by then.
 const namespaceTerminatingRequeue = 30 * time.Second
