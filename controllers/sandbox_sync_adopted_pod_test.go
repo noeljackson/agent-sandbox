@@ -157,6 +157,60 @@ func TestSyncAdoptedPodMetadata_PatchesMetadataAndLeavesZeroDrift(t *testing.T) 
 	require.Len(t, podPatches, 1, "SandboxReconciler.reconcilePod must not duplicate the Pod patch")
 }
 
+func TestSyncAdoptedPodMetadata_HonorsCustomPodNameAnnotation(t *testing.T) {
+	ctx := context.Background()
+	scheme := syncAdoptedTestScheme(t)
+
+	sb := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "warm-custom",
+			Namespace: "default",
+			UID:       types.UID("sb-custom-uid"),
+			Annotations: map[string]string{
+				sandboxv1beta1.SandboxPodNameAnnotation: "custom-backing-pod",
+			},
+		},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					ObjectMeta: sandboxv1beta1.PodMetadata{
+						Labels: map[string]string{"sandbox.users.io/environment-id": "env-custom"},
+					},
+				},
+			},
+		},
+	}
+
+	isCtrl := true
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "custom-backing-pod",
+			Namespace: sb.Namespace,
+			UID:       types.UID("pod-custom-uid"),
+			Labels: map[string]string{
+				sandboxLabel:                   NameHash(sb.Name),
+				sandboxv1beta1.SandboxUIDLabel: string(sb.UID),
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1beta1.GroupVersion.String(),
+				Kind:       "Sandbox",
+				Name:       sb.Name,
+				UID:        sb.UID,
+				Controller: &isCtrl,
+			}},
+		},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(sb, pod).Build()
+	reconciler := &SandboxReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+	require.NoError(t, reconciler.SyncAdoptedPodMetadata(ctx, sb))
+
+	patched := &corev1.Pod{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), patched))
+	require.Equal(t, "env-custom", patched.Labels["sandbox.users.io/environment-id"])
+}
+
 func TestSyncAdoptedPodMetadata_RefusesUnsafeStates(t *testing.T) {
 	ctx := context.Background()
 	scheme := syncAdoptedTestScheme(t)

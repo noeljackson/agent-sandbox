@@ -96,6 +96,16 @@ func TestSandboxClaimAdoption_InlinePodPatchOverlapsStatusAndAvoidsDuplicatePatc
 		WithScheme(scheme).
 		WithObjects(template, pool, member, pod, claim).
 		WithStatusSubresource(claim, member, pool).
+		WithIndex(&corev1.Pod{}, ".metadata.labels[agents.x-k8s.io/sandbox-name-hash]", func(rawObj client.Object) []string {
+			p, ok := rawObj.(*corev1.Pod)
+			if !ok {
+				return nil
+			}
+			if hash := p.Labels["agents.x-k8s.io/sandbox-name-hash"]; hash != "" {
+				return []string{hash}
+			}
+			return nil
+		}).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 				if _, isPod := obj.(*corev1.Pod); isPod {
@@ -171,13 +181,28 @@ func TestSandboxClaimAdoption_InlinePodPatchOverlapsStatusAndAvoidsDuplicatePatc
 	require.Equal(t, metav1.ConditionFalse, cond.Status)
 	require.Equal(t, ClaimReasonSandboxUpdatePending, cond.Reason)
 
-	// A follow-up SandboxReconciler pass updates Sandbox/status without
-	// re-patching the Pod (zero Pod metadata drift).
+	// A follow-up SandboxReconciler.Reconcile pass advances
+	// Sandbox.status.observedGeneration without re-patching the Pod (zero
+	// Pod metadata drift), and the next Claim reconcile turns Ready=True.
+	_, err = sandboxReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(member)})
+	require.NoError(t, err)
+	require.Equal(t, int32(1), podPatchCount.Load(), "SandboxReconciler.Reconcile must not duplicate the Pod patch")
+
 	updatedSandbox := &sandboxv1beta1.Sandbox{}
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(member), updatedSandbox))
 	require.Equal(t, int64(2), updatedSandbox.Generation)
-	require.NoError(t, sandboxReconciler.SyncAdoptedPodMetadata(ctx, updatedSandbox))
-	require.Equal(t, int32(1), podPatchCount.Load(), "repeat metadata sync must be a no-op")
+	sbReady := meta.FindStatusCondition(updatedSandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, sbReady)
+	require.Equal(t, metav1.ConditionTrue, sbReady.Status)
+	require.Equal(t, int64(2), sbReady.ObservedGeneration)
+
+	_, err = claimReconciler.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)})
+	require.NoError(t, err)
+	afterPass2 := &extensionsv1beta1.SandboxClaim{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(claim), afterPass2))
+	cond2 := meta.FindStatusCondition(afterPass2.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, cond2)
+	require.Equal(t, metav1.ConditionTrue, cond2.Status)
 }
 
 func TestSandboxClaimAdoption_InlinePodPatchErrorIsNonFatal(t *testing.T) {

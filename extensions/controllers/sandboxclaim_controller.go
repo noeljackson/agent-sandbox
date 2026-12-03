@@ -447,7 +447,11 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if freshlyAdopted && sandbox != nil && reconcileErr == nil && r.PostAdoptionPodSync != nil {
 		// Overlap the targeted Pod metadata patch with the claim status write
 		// (disjoint K8s objects; sandbox is read-only here) so both land in one
-		// round-trip right after completeAdoption's Sandbox patch.
+		// round-trip right after completeAdoption's Sandbox patch. Snapshot
+		// claimName and sandboxName up front so the Pod goroutine never reads
+		// *claim while r.updateStatus updates it in place.
+		claimName := claim.Name
+		sandboxName := sandbox.Name
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
@@ -458,7 +462,7 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			defer wg.Done()
 			if syncErr := r.PostAdoptionPodSync(ctx, sandbox); syncErr != nil {
 				logger.V(1).Info("Inline post-adoption Pod metadata patch deferred to SandboxReconciler",
-					"sandbox", sandbox.Name, "claim", claim.Name, "error", syncErr)
+					"sandbox", sandboxName, "claim", claimName, "error", syncErr)
 			}
 		}()
 		wg.Wait()
