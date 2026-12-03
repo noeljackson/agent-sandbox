@@ -17,6 +17,9 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -86,9 +89,9 @@ func TestSyncAdoptedPodMetadata_PatchesMetadataAndLeavesZeroDrift(t *testing.T) 
 				"agents.x-k8s.io/warm-pool-member": "pool-1",
 			},
 			Annotations: map[string]string{
-				"cluster-autoscaler.kubernetes.io/safe-to-evict":       "true",
-				sandboxv1beta1.SandboxPropagatedLabelsAnnotation:       "app,agents.x-k8s.io/warm-pool-member",
-				sandboxv1beta1.SandboxPropagatedAnnotationsAnnotation:  "cluster-autoscaler.kubernetes.io/safe-to-evict",
+				"cluster-autoscaler.kubernetes.io/safe-to-evict":      "true",
+				sandboxv1beta1.SandboxPropagatedLabelsAnnotation:      "app,agents.x-k8s.io/warm-pool-member",
+				sandboxv1beta1.SandboxPropagatedAnnotationsAnnotation: "cluster-autoscaler.kubernetes.io/safe-to-evict",
 			},
 			OwnerReferences: []metav1.OwnerReference{{
 				APIVersion: sandboxv1beta1.GroupVersion.String(),
@@ -373,4 +376,306 @@ func TestSyncAdoptedPodMetadata_RefusesUnsafeStates(t *testing.T) {
 			require.Zero(t, patchCount, "unsafe state must never patch the Pod")
 		})
 	}
+}
+
+func TestSyncAdoptedPodMetadata_DedupesStaleCacheRaceWithReconcilePod(t *testing.T) {
+	ctx := context.Background()
+	scheme := syncAdoptedTestScheme(t)
+	isCtrl := true
+
+	makeSandboxAndPod := func() (*sandboxv1beta1.Sandbox, *corev1.Pod) {
+		sb := &sandboxv1beta1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "warm-race",
+				Namespace: "default",
+				UID:       types.UID("sb-race-uid"),
+			},
+			Spec: sandboxv1beta1.SandboxSpec{
+				SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+					PodTemplate: sandboxv1beta1.PodTemplate{
+						ObjectMeta: sandboxv1beta1.PodMetadata{
+							Labels: map[string]string{
+								"sandbox.users.io/environment-id": "env-race",
+							},
+						},
+					},
+				},
+			},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:            "warm-race",
+				Namespace:       "default",
+				UID:             types.UID("pod-race-uid"),
+				ResourceVersion: "100",
+				Labels: map[string]string{
+					sandboxLabel:                     NameHash("warm-race"),
+					sandboxv1beta1.SandboxUIDLabel:   string(sb.UID),
+					"sandbox.users.io/warm-pool-tag": "pool-a",
+				},
+				Annotations: map[string]string{
+					sandboxv1beta1.SandboxPropagatedLabelsAnnotation: "sandbox.users.io/warm-pool-tag",
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: sandboxv1beta1.GroupVersion.String(),
+					Kind:       "Sandbox",
+					Name:       sb.Name,
+					UID:        sb.UID,
+					Controller: &isCtrl,
+				}},
+			},
+		}
+		return sb, pod
+	}
+
+	t.Run("SyncAdoptedPodMetadata then reconcilePod with stale cached Pod issues single PATCH", func(t *testing.T) {
+		sb, pod := makeSandboxAndPod()
+		stalePod := pod.DeepCopy()
+
+		var podPatches atomic.Int32
+		var serveStalePod atomic.Bool
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(sb, pod).
+			WithIndex(&corev1.Pod{}, podSandboxNameHashIndex, func(obj client.Object) []string {
+				if val, ok := obj.GetLabels()[sandboxLabel]; ok {
+					return []string{val}
+				}
+				return nil
+			}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if serveStalePod.Load() {
+						if p, ok := obj.(*corev1.Pod); ok && key.Name == stalePod.Name && key.Namespace == stalePod.Namespace {
+							stalePod.DeepCopyInto(p)
+							return nil
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if serveStalePod.Load() {
+						if pl, ok := list.(*corev1.PodList); ok {
+							pl.Items = []corev1.Pod{*stalePod.DeepCopy()}
+							return nil
+						}
+					}
+					return cl.List(ctx, list, opts...)
+				},
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						podPatches.Add(1)
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			Build()
+
+		reconciler := &SandboxReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+		require.NoError(t, reconciler.SyncAdoptedPodMetadata(ctx, sb))
+		require.Equal(t, int32(1), podPatches.Load())
+
+		// Simulate informer lag: reconcilePod still sees the pre-patch RV "100".
+		serveStalePod.Store(true)
+		gotPod, err := reconciler.reconcilePod(ctx, sb, NameHash(sb.Name), nil)
+		require.NoError(t, err)
+		require.NotNil(t, gotPod)
+		require.Equal(t, "env-race", gotPod.Labels["sandbox.users.io/environment-id"])
+		require.Equal(t, int32(1), podPatches.Load(), "reconcilePod must not repeat an identical PATCH against a stale Pod RV")
+
+		// Once the Sandbox template changes (different patch bytes), even on the same RV,
+		// reconcilePod must issue a fresh PATCH.
+		sbChanged := sb.DeepCopy()
+		sbChanged.Spec.PodTemplate.ObjectMeta.Labels["sandbox.users.io/environment-id"] = "env-changed"
+		_, err = reconciler.reconcilePod(ctx, sbChanged, NameHash(sbChanged.Name), nil)
+		require.NoError(t, err)
+		require.Equal(t, int32(2), podPatches.Load(), "different desired metadata must not be suppressed")
+	})
+
+	t.Run("reconcilePod then SyncAdoptedPodMetadata with stale cached Pod issues single PATCH", func(t *testing.T) {
+		sb, pod := makeSandboxAndPod()
+		stalePod := pod.DeepCopy()
+
+		var podPatches atomic.Int32
+		var serveStalePod atomic.Bool
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(sb, pod).
+			WithIndex(&corev1.Pod{}, podSandboxNameHashIndex, func(obj client.Object) []string {
+				if val, ok := obj.GetLabels()[sandboxLabel]; ok {
+					return []string{val}
+				}
+				return nil
+			}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if serveStalePod.Load() {
+						if p, ok := obj.(*corev1.Pod); ok && key.Name == stalePod.Name && key.Namespace == stalePod.Namespace {
+							stalePod.DeepCopyInto(p)
+							return nil
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						podPatches.Add(1)
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			Build()
+
+		reconciler := &SandboxReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+		_, err := reconciler.reconcilePod(ctx, sb, NameHash(sb.Name), nil)
+		require.NoError(t, err)
+		require.Equal(t, int32(1), podPatches.Load())
+
+		serveStalePod.Store(true)
+		require.NoError(t, reconciler.SyncAdoptedPodMetadata(ctx, sb))
+		require.Equal(t, int32(1), podPatches.Load(), "SyncAdoptedPodMetadata must not repeat reconcilePod's identical PATCH")
+	})
+
+	t.Run("external Pod RV drift, Pod UID replacement, TTL expiry, and failed PATCH never suppress", func(t *testing.T) {
+		sb, pod := makeSandboxAndPod()
+		currentPod := pod.DeepCopy()
+		now := time.Now()
+
+		var podPatches atomic.Int32
+		var failNextPatch atomic.Bool
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(sb, pod).
+			WithIndex(&corev1.Pod{}, podSandboxNameHashIndex, func(obj client.Object) []string {
+				if val, ok := obj.GetLabels()[sandboxLabel]; ok {
+					return []string{val}
+				}
+				return nil
+			}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if p, ok := obj.(*corev1.Pod); ok && key.Name == currentPod.Name && key.Namespace == currentPod.Namespace {
+						currentPod.DeepCopyInto(p)
+						return nil
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						if failNextPatch.Swap(false) {
+							return errors.New("transient apiserver error")
+						}
+						podPatches.Add(1)
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			Build()
+
+		reconciler := &SandboxReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+		reconciler.podMetaSync.now = func() time.Time { return now }
+
+		// Failed PATCH must not record dedup state.
+		failNextPatch.Store(true)
+		require.Error(t, reconciler.SyncAdoptedPodMetadata(ctx, sb))
+		require.Equal(t, int32(0), podPatches.Load())
+
+		// Retry succeeds and records RV "100".
+		require.NoError(t, reconciler.SyncAdoptedPodMetadata(ctx, sb))
+		require.Equal(t, int32(1), podPatches.Load())
+
+		// External drift: Pod RV advanced to "105" with stale labels -> must patch again.
+		currentPod.ResourceVersion = "105"
+		require.NoError(t, reconciler.SyncAdoptedPodMetadata(ctx, sb))
+		require.Equal(t, int32(2), podPatches.Load())
+
+		// Pod recreated with new UID on same RV "105" -> must patch again.
+		currentPod.UID = types.UID("pod-recreated-uid")
+		require.NoError(t, reconciler.SyncAdoptedPodMetadata(ctx, sb))
+		require.Equal(t, int32(3), podPatches.Load())
+
+		// TTL expired -> must patch again.
+		now = now.Add(podMetadataSyncTTL + time.Second)
+		require.NoError(t, reconciler.SyncAdoptedPodMetadata(ctx, sb))
+		require.Equal(t, int32(4), podPatches.Load())
+	})
+
+	t.Run("concurrent SyncAdoptedPodMetadata and reconcilePod serialize cleanly under race detector", func(t *testing.T) {
+		sb, pod := makeSandboxAndPod()
+		stalePod := pod.DeepCopy()
+
+		var podPatches atomic.Int32
+		inFlight := atomic.Int32{}
+		maxConcurrent := atomic.Int32{}
+
+		c := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(sb, pod).
+			WithIndex(&corev1.Pod{}, podSandboxNameHashIndex, func(obj client.Object) []string {
+				if val, ok := obj.GetLabels()[sandboxLabel]; ok {
+					return []string{val}
+				}
+				return nil
+			}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if p, ok := obj.(*corev1.Pod); ok && key.Name == stalePod.Name && key.Namespace == stalePod.Namespace {
+						stalePod.DeepCopyInto(p)
+						return nil
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if pl, ok := list.(*corev1.PodList); ok {
+						pl.Items = []corev1.Pod{*stalePod.DeepCopy()}
+						return nil
+					}
+					return cl.List(ctx, list, opts...)
+				},
+				Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						cur := inFlight.Add(1)
+						for {
+							prev := maxConcurrent.Load()
+							if cur <= prev || maxConcurrent.CompareAndSwap(prev, cur) {
+								break
+							}
+						}
+						time.Sleep(5 * time.Millisecond)
+						podPatches.Add(1)
+						err := cl.Patch(ctx, obj, patch, opts...)
+						inFlight.Add(-1)
+						return err
+					}
+					return cl.Patch(ctx, obj, patch, opts...)
+				},
+			}).
+			Build()
+
+		reconciler := &SandboxReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 4 {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				require.NoError(t, reconciler.SyncAdoptedPodMetadata(ctx, sb.DeepCopy()))
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, err := reconciler.reconcilePod(ctx, sb.DeepCopy(), NameHash(sb.Name), nil)
+				require.NoError(t, err)
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		require.Equal(t, int32(1), maxConcurrent.Load(), "per-Pod lock must serialize concurrent patches")
+		require.Equal(t, int32(1), podPatches.Load(), "8 racing callers against the same stale Pod RV must issue strictly 1 PATCH")
+	})
 }

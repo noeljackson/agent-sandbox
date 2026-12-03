@@ -260,6 +260,11 @@ type SandboxReconciler struct {
 	// for why this one piece of in-memory state is unavoidable and why
 	// losing it is harmless.
 	deferralClock deferredWriteClock
+
+	// podMetaSync coordinates concurrent metadata-only Pod PATCHes between
+	// SyncAdoptedPodMetadata and reconcilePod so a warm-pool adoption issues
+	// a single PATCH Pod instead of two racing writes against a stale cache.
+	podMetaSync podMetadataSync
 }
 
 //+kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
@@ -420,10 +425,14 @@ func (r *SandboxReconciler) SyncAdoptedPodMetadata(ctx context.Context, sandbox 
 		return nil
 	}
 
-	podName := resolvePodName(sandbox)
+	podKey := types.NamespacedName{Name: resolvePodName(sandbox), Namespace: sandbox.Namespace}
+	unlockPod := r.podMetaSync.lock(podKey)
+	defer unlockPod()
+
 	pod := &corev1.Pod{}
-	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: sandbox.Namespace}, pod); err != nil {
+	if err := r.Get(ctx, podKey, pod); err != nil {
 		if k8serrors.IsNotFound(err) {
+			r.podMetaSync.clear(podKey)
 			return nil
 		}
 		return err
@@ -432,11 +441,23 @@ func (r *SandboxReconciler) SyncAdoptedPodMetadata(ctx context.Context, sandbox 
 		return nil
 	}
 
+	prePatchRV := pod.ResourceVersion
 	patch := client.MergeFrom(pod.DeepCopy())
 	if !r.updatePodMetadata(ctx, pod, sandbox, NameHash(sandbox.Name)) {
+		r.podMetaSync.clearIfCaughtUp(podKey, pod.UID, prePatchRV)
 		return nil
 	}
-	return r.Patch(ctx, pod, patch)
+	patchBytes, patchErr := patch.Data(pod)
+	if patchErr == nil && r.podMetaSync.alreadySynced(podKey, pod.UID, prePatchRV, string(patchBytes)) {
+		return nil
+	}
+	if err := r.Patch(ctx, pod, patch); err != nil {
+		return err
+	}
+	if patchErr == nil {
+		r.podMetaSync.record(podKey, pod.UID, prePatchRV, pod.ResourceVersion, string(patchBytes))
+	}
+	return nil
 }
 
 // namespaceTerminatingRequeue is how long to wait before re-checking a
@@ -1750,6 +1771,12 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		// Deferral only applies when the pod is already owned by this
 		// sandbox: ownership transfers (SetControllerReference above,
 		// needsUpdate=true) are adoption-lock-adjacent and stay synchronous.
+		podKey := types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}
+		prePatchRV := pod.ResourceVersion
+		canDedupPatch := ownership == resourceOwnedBySandbox && !needsUpdate
+		unlockPod := r.podMetaSync.lock(podKey)
+		defer unlockPod()
+
 		metadataUpdated := r.updatePodMetadata(ctx, pod, sandbox, nameHash)
 		if metadataUpdated || needsUpdate {
 			// deferred: no write this pass; Reconcile requeues this request
@@ -1757,10 +1784,25 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			deferrable := wd != nil && ownership == resourceOwnedBySandbox && !needsUpdate
 			deferred := deferrable && !wd.shouldWrite()
 			if !deferred {
-				if err := r.Patch(ctx, pod, patch); err != nil {
-					return nil, fmt.Errorf("failed to patch pod: %w", err)
+				patchBytes, patchErr := patch.Data(pod)
+				if canDedupPatch && patchErr == nil && r.podMetaSync.alreadySynced(podKey, pod.UID, prePatchRV, string(patchBytes)) {
+					// SyncAdoptedPodMetadata (or a sibling pass) already
+					// committed this exact merge patch from the same cached
+					// Pod ResourceVersion; skip the duplicate PATCH while the
+					// informer catches up.
+				} else {
+					if err := r.Patch(ctx, pod, patch); err != nil {
+						return nil, fmt.Errorf("failed to patch pod: %w", err)
+					}
+					if canDedupPatch && patchErr == nil {
+						r.podMetaSync.record(podKey, pod.UID, prePatchRV, pod.ResourceVersion, string(patchBytes))
+					} else {
+						r.podMetaSync.clear(podKey)
+					}
 				}
 			}
+		} else {
+			r.podMetaSync.clearIfCaughtUp(podKey, pod.UID, prePatchRV)
 		}
 
 		// TODO - Do we enforce (change) spec if a pod exists ?
